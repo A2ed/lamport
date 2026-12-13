@@ -162,10 +162,10 @@ def test_corpus_is_strict(tmp_path: Path, override: dict[str, object], match: st
 
 def test_shipped_corpora_and_calibrations_load() -> None:
     corpus = ROOT / "calibrations" / "public" / "corpus"
-    for name in ("nim", "amd"):  # inferencemax.yaml is downloaded, not shipped
+    for name in ("nim", "amd", "sglang"):  # inferencemax.yaml is downloaded, not shipped
         assert public.load_corpus(corpus / f"{name}.yaml")
     cals = sorted((ROOT / "calibrations" / "public").glob("*.calib.yaml"))
-    assert len(cals) >= 6
+    assert len(cals) >= 7
     for path in cals:
         doc = json.loads(_core.load_calibration(str(path))[0])
         assert doc["schema"] == "calib-v1"
@@ -295,7 +295,8 @@ def test_calibration_merges_stages_and_leaves_decode_alone() -> None:
 def test_describe_reports_ttft() -> None:
     index = json.loads((ROOT / "calibrations" / "public" / "index.json").read_text("utf-8"))
     for key, entry in index.items():
-        r = public.resolve("public", key.split(".")[0])
+        mach, eng = key.split(".", 1)
+        r = public.resolve(f"public:{eng}", mach)
         text = r.describe()
         if entry["ttft"] and entry["ttft"]["prefill_shipped"]:
             assert "TTFT (prefill calibrated)" in text and "serving overhead" in text
@@ -392,3 +393,65 @@ def test_qwen3_2xh100_guide_commands(capsys: pytest.CaptureFixture[str], tmp_pat
         ],
     }
     serve.validate(tied_ep)
+
+
+def test_sglang_corpus_and_calibrations() -> None:
+    pts = public.load_corpus(ROOT / "calibrations" / "public" / "corpus" / "sglang.yaml")
+    assert len(pts) >= 100
+    by_machine: dict[str, list[public.Point]] = {}
+    for p in pts:
+        assert p.engine == "sglang"
+        assert p.engine_version
+        assert p.source.url.startswith("https://")
+        assert p.source.evidence in ("page", "raw-file")
+        assert (ROOT / "models" / p.model / "config.json").is_file()
+        assert (ROOT / "machines" / f"{p.machine}.yaml").is_file()
+        by_machine.setdefault(p.machine, []).append(p)
+
+    # Every point in the committed SGLang corpus must be feasible under the base cost model.
+    for mach, mpts in by_machine.items():
+        base = machine.load(ROOT / "machines" / f"{mach}.yaml").data
+        sp = public.space(base, ("bw", "hop", "c0"))
+        pr = public.Predictor(ROOT, base, sp)
+        for p in mpts:
+            assert pr.predict(p, sp.start) > 0
+
+    # Both B200 and MI300X have multi-model decode points whose corpus-only fits substantially
+    # reduce error over uncalibrated. MI300X is shipped; B200 stays reproducible from the corpus
+    # but is not shipped yet (55% held-out-model error with only four non-DeepSeek points).
+    for mach in ("b200x8-nvlink", "mi300x8-xgmi"):
+        tpot = [p for p in by_machine[mach] if p.metric == "tpot"]
+        assert len({p.model for p in tpot}) >= 2
+        f = public.fit_points(ROOT, mach, tpot, ("bw", "hop", "c0"))
+        uncal = float(
+            np.median(np.abs([u / p.value - 1 for u, p in zip(f.uncalibrated, tpot, strict=True)]))
+        )
+        fitted = float(np.median(np.abs(f.errors())))
+        assert fitted < uncal
+
+    r = public.resolve("public:sglang", "mi300x8-xgmi")
+    assert r.path.name == "mi300x8-xgmi.sglang.calib.yaml" and r.engine == "sglang"
+    assert r.accuracy is not None
+    assert r.accuracy["held_out_model"] is not None
+    text = r.describe()
+    assert "public calibration for mi300x8-xgmi (sglang):" in text
+    assert "held-out benchmark runs" in text and "on a held-out model" in text
+
+    with pytest.raises(ValueError, match="no public calibration for b200x8-nvlink on sglang"):
+        public.resolve("public:sglang", "b200x8-nvlink")
+
+
+def test_cli_plan_with_sglang_public_calibration(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    rc = main([
+        "plan", "--model", str(ROOT / "models" / "llama-4-scout"), "--machine",
+        str(ROOT / "machines" / "mi300x8-xgmi.yaml"), "--concurrency", "16", "--context", "2048",
+        "--weights", "bf16", "--engine", "sglang", "--calibration", "public",
+        "-o", str(tmp_path / "p.json"),
+    ])  # fmt: skip
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.startswith("public calibration for mi300x8-xgmi (sglang): TPOT median error")
+    ir = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
+    assert ir["provenance"]["calibration"]
