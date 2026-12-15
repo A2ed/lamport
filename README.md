@@ -204,23 +204,40 @@ Full options: [CLI reference](https://zenedgex.in/lamport/docs/reference/cli/).
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A[HF config] --> C[Cost model]
-    B[Machine file] --> C
-    W[Workload] --> C
-    C --> X[Split search<br/>exact pruning]
-    X --> P[Placement MILP<br/>HiGHS]
-    P --> R[Plan + analysis]
-    R --> E1[vLLM / SGLang command]
-    R --> E2[Sizing · export · report]
-```
+<img src=".github/assets/how-it-works.svg" alt="How Lamport works: describe the model, machine, workload and calibration; the Rust core models costs, searches splits, places memory and simulates load; use the plan to launch engines, size hardware and export; verify with bench ab and feed measurements back through calibrate fit" width="100%">
 
-One analytic cost model covers GPUs, dataflow chips (SN40L) and in-memory compute (Corsair), in a Rust core checked against a NumPy reference to 1e-9. Planning Kimi-K2 (1T parameters) on 1,024 GPUs takes about 3 s on a laptop. [Architecture](docs/architecture.md) · [cost model](docs/design/cost-model.md).
+| Step | What happens |
+|---|---|
+| **1 · Describe** | A model is built from its Hugging Face config, with exact parameter counts. Hardware is a YAML machine file: memory tiers, links and compute peaks, each with a cited source and a confidence label. Workloads come from public traces (Azure, Mooncake). A calibration is optional: `--calibration public` uses one fitted to published results, or fit your own. |
+| **2 · Decide** | One analytic cost model prices a decode or prefill step on any split. The search enumerates TP/DP/PP/EP and prunes with proven lower bounds, so the best split is kept. A MILP places weights, experts and KV across tiers. A trace simulator predicts TTFT and TPOT under load. Options within the model's error band are reported as ties. |
+| **3 · Use** | Every plan explains where its time goes and how far it is from the bound. `lamport serve` launches it on vLLM or SGLang with allow-listed flags. `lamport size` finds the cheapest machine for a latency target, before silicon exists. |
+| **4 · Verify** | `lamport bench ab` runs the plan against the engine's default on the same devices, with 95% confidence intervals. Measurements feed `lamport calibrate fit`, which tightens the next plan. |
+
+**Under the hood:** a Rust core with a Python CLI and API, checked against an independent NumPy reference to 1e-9 on every change. Planning Kimi-K2 (1T parameters) on 1,024 GPUs takes about 3 s on a laptop. Lamport never compiles kernels and never changes model math. More: [architecture](docs/architecture.md) · [cost model](docs/design/cost-model.md) · [machine files](docs/design/machine-file.md).
 
 **Hardware:** 8× H100, H200, B200, A100, MI300X, MI325X, MI355X · L40S, H100 PCIe · Gaudi 3 · TPU v6e · d-Matrix Corsair · SambaNova SN40L · Tenstorrent Blackhole · FuriosaAI RNGD · Rebellions Rebel100. `lamport detect` writes a file for any NVIDIA or AMD host. [All machines](https://zenedgex.in/lamport/docs/hardware/).
 
 **Models:** any Hugging Face config in the Llama, Mistral, Qwen 2/3/3.5/Next, Mixtral, Gemma 2/3, gpt-oss, DeepSeek V2/V3 and Kimi-K2 families, including MoE, MLA, sliding-window and linear attention.
+
+## For accelerator vendors
+
+Lamport connects to your hardware through the **HAL**, a small interface you implement over your own runtime. You keep your compiler, kernels and engine plugin; Lamport adds planning, sizing and calibration on top.
+
+<img src=".github/assets/hal.svg" alt="How accelerator vendors connect through the HAL: Lamport's planner, calibration and vendor-neutral export talk to your backend in process or isolated behind lamport hal-serve; L0 is describe, metrics and estimate, L1 adds reserve, release, compile, load and run; lamport hal-conformance gates each level; your engine plugin keeps serving; vendor data stays in a private workspace" width="100%">
+
+| Level | You implement | You get | Effort |
+|---|---|---|---|
+| **L0** | `describe`, `metrics`, `estimate` (optional) | Pre-silicon and customer sizing, calibration from your measurements, checked predictions, the vendor-neutral plan export | About one engineer-week |
+| **L1** | + `reserve`/`release`, `compile`, `load`/`run` | Lamport's per-tier memory budgets applied by your compiler, as hints with a reported result | Depends on your compiler; scoped in a pilot |
+
+```sh
+lamport vendor init ~/acme-lamport --name acme-x1 --from machines/fractile-like.yaml   # private workspace
+lamport hal-conformance acme_hal:fixture --remote -o results.json                    # 12 checks, isolated
+lamport hal-serve acme_hal:fixture --listen tcp:127.0.0.1:7700                       # serve your backend
+lamport plan ... --export acme-x1.export.json                                        # plan for your compiler
+```
+
+A reference backend over a machine file passes L0 and L1, in process and through the socket. Guides: [vendor guide](docs/vendor-guide.md) · [HAL spec](docs/hal.md) · [pilots](docs/pilot.md).
 
 ## Evidence
 
