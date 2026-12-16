@@ -39,10 +39,13 @@ MACHINES = (
     "h100x8-nvlink", "h200x8-nvlink", "b200x8-nvlink",
     "mi300x8-xgmi", "mi325x8-xgmi", "mi355x8-xgmi",
 )  # fmt: skip
-SGLANG_MACHINES = ("b200x8-nvlink", "mi300x8-xgmi")
+SGLANG_MACHINES = ("a100x8-nvlink", "b200x8-nvlink", "mi300x8-xgmi")
 # B200 ships since Qwen3-235B-A22B joined its corpus (13 non-DeepSeek TPOT points of 40):
 # held-out-model error 25%, against 55% with only four non-DeepSeek points.
 SGLANG_SHIPPED = frozenset({"b200x8-nvlink", "mi300x8-xgmi"})
+# A100 has one SGLang model (Llama-3.1-70B, one source), so no held-out test: reproducible only. Its
+# external check is NVIDIA NIM's A100 rows (engine not stated), never fitted.
+SGLANG_EXTERNAL = frozenset({"a100x8-nvlink"})
 ENGINE = "vllm"
 
 
@@ -326,7 +329,13 @@ def main() -> int:
     ext = public.load_corpus(CORPUS / "nim.yaml") + public.load_corpus(CORPUS / "amd.yaml")
     rows = [evaluate(m, fit_pts, ext, ENGINE) for m in MACHINES]
     sglang_rows = [
-        evaluate(m, fit_pts + sglang_pts, [], "sglang", ship=m in SGLANG_SHIPPED)
+        evaluate(
+            m,
+            fit_pts + sglang_pts,
+            ext if m in SGLANG_EXTERNAL else [],
+            "sglang",
+            ship=m in SGLANG_SHIPPED,
+        )
         for m in SGLANG_MACHINES
     ]
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -343,6 +352,13 @@ def main() -> int:
                 f"{_pct(d['uncalibrated'])} (bias {100 * d['uncalibrated']['bias']:+.0f}%)"
             )
     _print_tables(sglang_rows, "SGLang:")
+    for r in sglang_rows:
+        for url, d in r["external"].items():
+            print(
+                f"- external {r['machine']} {url}: n={d['calibrated']['n']} "
+                f"{_pct(d['calibrated'])} (bias {100 * d['calibrated']['bias']:+.0f}%) vs "
+                f"{_pct(d['uncalibrated'])} (bias {100 * d['uncalibrated']['bias']:+.0f}%)"
+            )
     return 0
 
 
