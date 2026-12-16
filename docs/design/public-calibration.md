@@ -16,6 +16,8 @@ lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
 
 `--calibration public` (on `plan`, `size`, `pd`, `afd` and `report`) picks `calibrations/public/<machine>.<engine>.calib.yaml` from the machine file's name. The engine is the plan's first `--engine`, else vLLM; `public:<engine>` names it. Lamport prints that calibration's measured accuracy from `calibrations/public/index.json`, which `evaluate.py` writes alongside the files. A machine without a public calibration is refused, with the list of those that exist.
 
+`--json` prints the fit as JSON on stdout instead of text: each estimate with its 95% interval, the fitted and uncalibrated errors, and, when asked for, the held-out and prefill results (schema `calib-public-v1`). The calibration file is written either way.
+
 A public calibration describes **vLLM or SGLang as published**, on that GPU, over the corpus's models and versions. It isn't a calibration of your deployment: your own kit run (`lamport calibrate kit`/`fit`) always takes precedence.
 
 ## Why

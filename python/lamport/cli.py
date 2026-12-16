@@ -270,18 +270,45 @@ def _fit_prefill(args: argparse.Namespace, root: Path, base: dict[str, Any],
         limit = public.TTFT_MAX_CONCURRENCY
         raise SystemExit(f"calibrate public: --prefill needs TTFT points at concurrency <= "
                          f"{limit} for this machine and engine")  # fmt: skip
-    f2 = public.fit_points(root, args.machine, ttft, public.PREFILL_PARAMS, fixed=fx)
-    print(f"  prefill stage: {len(ttft)} TTFT points, decode held at the fit above")
-    for e in f2.estimates:
-        print(f"  {e.name:8s} {e.value:.4g}  95% [{e.lo:.4g}, {e.hi:.4g}]  was {e.start:.4g}")
-    print("  (t0, the serving overhead per request, is reported, not written)")
-    return f2
+    return public.fit_points(root, args.machine, ttft, public.PREFILL_PARAMS, fixed=fx)
+
+
+def _print_public_fit(
+    args: argparse.Namespace,
+    f: public.Fit,
+    *,
+    dropped: int,
+    loso: list[public.HeldOut] | None,
+    f2: public.Fit | None,
+    out: str,
+) -> None:
+    err = f.errors()
+    unc = [u / p.value - 1 for u, p in zip(f.uncalibrated, f.points, strict=True)]
+    print(
+        f"{args.machine} on {args.engine}: {len(f.points)} points from {f.sources} sources "
+        f"({dropped} that don't fit in memory left out)"
+    )
+    for e in f.estimates:
+        flag = "" if e.identified else "  (barely moved by the data: prior dominates)"
+        print(f"  {e.name:8s} {e.value:.4g}  95% [{e.lo:.4g}, {e.hi:.4g}]  was {e.start:.4g}{flag}")
+    med = sorted(abs(x) for x in err)[len(err) // 2]
+    med_u = sorted(abs(x) for x in unc)[len(unc) // 2]
+    print(f"  median |error|: {med:.1%} fitted, {med_u:.1%} uncalibrated (in sample)")
+    if loso is not None:
+        h = sorted(abs(x.error) for x in loso)
+        print(f"  median |error| on held-out sources: {h[len(h) // 2]:.1%}")
+    if f2 is not None:
+        print(f"  prefill stage: {len(f2.points)} TTFT points, decode held at the fit above")
+        for e in f2.estimates:
+            print(f"  {e.name:8s} {e.value:.4g}  95% [{e.lo:.4g}, {e.hi:.4g}]  was {e.start:.4g}")
+        print("  (t0, the serving overhead per request, is reported, not written)")
+    print(f"wrote {out}")
 
 
 def _calibrate_public_list(args: argparse.Namespace) -> int:
     if args.path:
         raise SystemExit("calibrate public --list: takes no corpus paths")
-    if args.machine or args.engine or args.output or args.prefill or args.held_out:
+    if args.machine or args.engine or args.output or args.prefill or args.held_out or args.json:
         raise SystemExit("calibrate public --list: cannot be combined with fitting options")
     directory = None if args.root is None else Path(args.root) / public.PUBLIC_DIR
     try:
@@ -318,27 +345,25 @@ def _calibrate_public(args: argparse.Namespace) -> int:
     if not usable:
         raise SystemExit(f"calibrate public: no usable {args.engine} points for {args.machine}")
     f = public.fit_points(root, args.machine, usable, names)
-    err = f.errors()
-    unc = [u / p.value - 1 for u, p in zip(f.uncalibrated, usable, strict=True)]
-    print(
-        f"{args.machine} on {args.engine}: {len(usable)} points from {f.sources} sources "
-        f"({len(sel) - len(usable)} that don't fit in memory left out)"
-    )
-    for e in f.estimates:
-        flag = "" if e.identified else "  (barely moved by the data: prior dominates)"
-        print(f"  {e.name:8s} {e.value:.4g}  95% [{e.lo:.4g}, {e.hi:.4g}]  was {e.start:.4g}{flag}")
-    med = sorted(abs(x) for x in err)[len(err) // 2]
-    med_u = sorted(abs(x) for x in unc)[len(unc) // 2]
-    print(f"  median |error|: {med:.1%} fitted, {med_u:.1%} uncalibrated (in sample)")
-    if args.held_out:
-        loso = public.leave_one_source_out(root, args.machine, usable, names)
-        h = sorted(abs(x.error) for x in loso)
-        print(f"  median |error| on held-out sources: {h[len(h) // 2]:.1%}")
+    dropped = len(sel) - len(usable)
+    loso = public.leave_one_source_out(root, args.machine, usable, names) if args.held_out else None
     f2 = _fit_prefill(args, root, base, pts, f) if args.prefill else None
     doc = public.to_calibration(f, base, f2)
     out = args.output or f"{args.machine}.{args.engine}.calib.yaml"
     public.write_calibration(doc, out)
-    print(f"wrote {out}")
+    if args.json:
+        summary = public.fit_report(
+            f,
+            engine=args.engine,
+            dropped_infeasible=dropped,
+            held_out=loso,
+            prefill=f2,
+            output=out,
+            data_sha256=doc["data_sha256"],
+        )
+        print(json.dumps(summary, indent=2, allow_nan=False))
+    else:
+        _print_public_fit(args, f, dropped=dropped, loso=loso, f2=f2, out=out)
     return 0
 
 
@@ -412,6 +437,16 @@ def _calibrate_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_public_report_args(cal: argparse.ArgumentParser) -> None:
+    cal.add_argument("--held-out", action="store_true",
+                     help="public: also report leave-one-source-out error")  # fmt: skip
+    cal.add_argument(
+        "--json",
+        action="store_true",
+        help="public: print fit estimates, 95%% intervals and errors as JSON on stdout",
+    )
+
+
 def _add_import_args(cal: argparse.ArgumentParser) -> None:
     cal.add_argument("--root", default=None, help="public: repository root (machines/, models/)")
     cal.add_argument("--from", dest="source", default="furiosa-perf",
@@ -433,6 +468,8 @@ def _add_import_args(cal: argparse.ArgumentParser) -> None:
 def _calibrate(args: argparse.Namespace) -> int:
     if args.action == "public":
         return _calibrate_public(args)
+    if args.json:
+        raise SystemExit(f"calibrate {args.action}: --json is only for 'calibrate public'")
     if args.action == "import":
         return _calibrate_import(args)
     if args.list:
@@ -1730,8 +1767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="public: also fit prefill efficiency from TTFT (decode held); it beat "
         "the default on held-out data for B200 and MI300X/MI355X, not on H100/H200",
     )
-    cal.add_argument("--held-out", action="store_true",
-                     help="public: also report leave-one-source-out error")  # fmt: skip
+    _add_public_report_args(cal)
     _add_import_args(cal)
     cal.set_defaults(command="calibrate", func=_calibrate)
 
