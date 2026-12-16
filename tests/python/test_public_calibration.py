@@ -440,8 +440,7 @@ def test_sglang_corpus_and_calibrations() -> None:
             assert pr.predict(p, sp.start) > 0
 
     # Both B200 and MI300X have multi-model decode points whose corpus-only fits substantially
-    # reduce error over uncalibrated. MI300X is shipped; B200 stays reproducible from the corpus
-    # but is not shipped yet (55% held-out-model error with only four non-DeepSeek points).
+    # reduce error over uncalibrated. Both are shipped (B200 since Qwen3-235B-A22B joined it).
     for mach in ("b200x8-nvlink", "mi300x8-xgmi"):
         tpot = [p for p in by_machine[mach] if p.metric == "tpot"]
         assert len({p.model for p in tpot}) >= 2
@@ -452,16 +451,17 @@ def test_sglang_corpus_and_calibrations() -> None:
         fitted = float(np.median(np.abs(f.errors())))
         assert fitted < uncal
 
-    r = public.resolve("public:sglang", "mi300x8-xgmi")
-    assert r.path.name == "mi300x8-xgmi.sglang.calib.yaml" and r.engine == "sglang"
-    assert r.accuracy is not None
-    assert r.accuracy["held_out_model"] is not None
-    text = r.describe()
-    assert "public calibration for mi300x8-xgmi (sglang):" in text
-    assert "held-out benchmark runs" in text and "on a held-out model" in text
+    for mach in ("mi300x8-xgmi", "b200x8-nvlink"):
+        r = public.resolve("public:sglang", mach)
+        assert r.path.name == f"{mach}.sglang.calib.yaml" and r.engine == "sglang"
+        assert r.accuracy is not None
+        assert r.accuracy["held_out_model"] is not None
+        text = r.describe()
+        assert f"public calibration for {mach} (sglang):" in text
+        assert "held-out benchmark runs" in text and "on a held-out model" in text
 
-    with pytest.raises(ValueError, match="no public calibration for b200x8-nvlink on sglang"):
-        public.resolve("public:sglang", "b200x8-nvlink")
+    with pytest.raises(ValueError, match="no public calibration for h200x8-nvlink on sglang"):
+        public.resolve("public:sglang", "h200x8-nvlink")
 
 
 def test_cli_plan_with_sglang_public_calibration(

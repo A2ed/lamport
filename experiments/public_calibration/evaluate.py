@@ -40,9 +40,9 @@ MACHINES = (
     "mi300x8-xgmi", "mi325x8-xgmi", "mi355x8-xgmi",
 )  # fmt: skip
 SGLANG_MACHINES = ("b200x8-nvlink", "mi300x8-xgmi")
-# B200 stays reproducible in summary_sglang.json and via `lamport calibrate public`, but isn't
-# shipped yet: 55% held-out-model error (with only four non-DeepSeek points) is too weak.
-SGLANG_SHIPPED = frozenset({"mi300x8-xgmi"})
+# B200 ships since Qwen3-235B-A22B joined its corpus (13 non-DeepSeek TPOT points of 40):
+# held-out-model error 25%, against 55% with only four non-DeepSeek points.
+SGLANG_SHIPPED = frozenset({"b200x8-nvlink", "mi300x8-xgmi"})
 ENGINE = "vllm"
 
 
