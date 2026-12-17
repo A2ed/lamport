@@ -46,10 +46,26 @@ def test_every_candidate_splits_every_unit_whole(model: str) -> None:
         ("kimi-k2", 6),  # MLA: 64 query heads
         ("llama-3.1-70b", 24),  # 64 query heads
         ("qwen3-30b-a3b", 12),  # 32 query heads
+        ("nemotron-nano-9b-v2", 16),  # 8 Mamba-2 groups / 40 query heads
     ],
 )
 def test_known_refusals(model: str, tp: int) -> None:
     assert tp not in _tps(model, tp)
+
+
+@pytest.mark.parametrize(
+    ("model", "tp"),
+    [
+        ("llama-3.1-70b", 8),
+        ("llama-3.1-70b", 64),
+        ("deepseek-v3", 16),
+        ("qwen3.5-27b", 4),
+        ("gemma-3-1b", 4),
+        ("nemotron-nano-9b-v2", 8),
+    ],
+)
+def test_legal_splits_stay(model: str, tp: int) -> None:
+    assert tp in _tps(model, tp)
 
 
 def test_plan_no_longer_picks_tp3(tmp_path: Path) -> None:
@@ -78,3 +94,22 @@ def test_gpt_oss_on_seven_devices_is_realisable(tmp_path: Path) -> None:
     assert rc == 0
     launch = json.loads(out.with_suffix(".vllm.json").read_text(encoding="utf-8"))
     assert launch["realisable"], launch["unrealised"]
+
+
+@pytest.mark.parametrize(("groups", "bc"), [(1, "replicate"), (8, "heads")])
+def test_mamba2_bc_replicates_with_one_group(groups: int, bc: str) -> None:
+    """With one group vLLM replicates B and C on every TP shard; with several it splits them."""
+    c = {
+        "hidden_size": 64, "mamba_num_heads": 16, "mamba_head_dim": 8, "n_groups": groups,
+        "ssm_state_size": 4, "conv_kernel": 4, "use_conv_bias": True,
+    }  # fmt: skip
+    h, nh, inner, gn, k = 64, 16, 128, groups * 4, 5
+    tensors, heads, _ = layers._mamba2(c)
+    assert heads == nh
+    assert [(t.cls, t.params, t.shard) for t in tensors] == [
+        ("attn_qkv", h * (2 * inner + nh), "heads"),
+        ("attn_qkv", h * 2 * gn, bc),
+        ("norm", inner * k + 3 * nh + inner, "heads"),
+        ("norm", 2 * gn * k, bc),
+        ("attn_out", inner * h, "heads"),
+    ]

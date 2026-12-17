@@ -69,6 +69,12 @@ fn known_refusals() {
         ("kimi-k2", 6, 6, "MLA: 64 query heads"),
         ("llama-3.1-70b", 24, 24, "64 query heads"),
         ("qwen3-30b-a3b", 12, 12, "32 query heads"),
+        (
+            "nemotron-nano-9b-v2",
+            16,
+            16,
+            "8 Mamba-2 groups / 40 query heads",
+        ),
     ];
     for (model, devices, tp, why) in cases {
         assert!(
@@ -86,6 +92,7 @@ fn legal_splits_stay() {
         ("deepseek-v3", 16, 16),
         ("qwen3.5-27b", 4, 4),
         ("gemma-3-1b", 4, 4),
+        ("nemotron-nano-9b-v2", 8, 8),
     ] {
         assert!(
             tps(&inventory(model), devices).contains(&tp),

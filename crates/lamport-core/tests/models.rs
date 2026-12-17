@@ -662,3 +662,138 @@ fn gemma4_refuses_unmodelled_options() {
     let kv = ModelSpec::from_hf_config_str("g", &base(r#", "attention_k_eq_v": false"#)).unwrap();
     assert_eq!(kv.summary().kv_elements_per_token, 2 * 2 * 64 + 2 * 2 * 128);
 }
+
+/// Nemotron-H config JSON (NVIDIA Nemotron Nano v2 fields; Mamba dims shared by 9B and 12B).
+fn nemotron_h_config(hidden: u32, layers: usize, pattern: &str, inter: u32) -> String {
+    format!(
+        r#"{{
+        "model_type": "nemotron_h", "hidden_size": {hidden}, "vocab_size": 131072,
+        "tie_word_embeddings": false, "num_hidden_layers": {layers},
+        "hybrid_override_pattern": "{pattern}",
+        "num_attention_heads": 40, "num_key_value_heads": 8, "head_dim": 128,
+        "attention_bias": false, "mlp_bias": false, "mlp_hidden_act": "relu2",
+        "intermediate_size": {inter},
+        "mamba_num_heads": 128, "mamba_head_dim": 80, "n_groups": 8, "ssm_state_size": 128,
+        "conv_kernel": 4, "use_conv_bias": true, "mamba_proj_bias": false, "use_bias": false,
+        "chunk_size": 128, "time_step_rank": 256
+    }}"#
+    )
+}
+
+const NEMOTRON_9B_PATTERN: &str = "M-M-M-MM-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M*-M-MM-M-M-M-M-M-";
+
+fn nemotron_12b_pattern() -> String {
+    "M-M-M-M*-".repeat(6) + "M-M-M-M-"
+}
+
+/// Nemotron-H (Mamba-2 hybrid): exact parameter counts of NVIDIA-Nemotron-Nano-9B-v2 and
+/// -12B-v2 (published safetensors element counts).
+#[test]
+fn nemotron_h_matches_checkpoint_elements() {
+    let cfg9 = nemotron_h_config(4480, 56, NEMOTRON_9B_PATTERN, 15680);
+    let s9 = ModelSpec::from_hf_config_str("nemotron-nano-9b-v2", &cfg9)
+        .unwrap()
+        .summary();
+    assert_eq!(s9.total_params, 8_888_227_328);
+    let p12 = nemotron_12b_pattern();
+    assert_eq!(p12.len(), 62);
+    let cfg12 = nemotron_h_config(5120, 62, &p12, 20480);
+    let s12 = ModelSpec::from_hf_config_str("nemotron-nano-12b-v2", &cfg12)
+        .unwrap()
+        .summary();
+    assert_eq!(s12.total_params, 12_310_001_152);
+    // The pinned 9B config in models/ (see models/README.md) gives the same total.
+    assert_eq!(
+        spec("nemotron-nano-9b-v2").summary().total_params,
+        17_776_454_656 / 2
+    );
+}
+
+/// Issue #19: Mamba-2 state scales with batch, not context; only the 4 attention layers' KV
+/// grows with context.
+#[test]
+fn nemotron_h_state_is_context_independent() {
+    let cfg9 = nemotron_h_config(4480, 56, NEMOTRON_9B_PATTERN, 15680);
+    let m = ModelSpec::from_hf_config_str("n9", &cfg9).unwrap();
+    let s = m.summary();
+    // 27 Mamba layers: heads × head_dim × state SSM, (inner + 2·groups·state) × (kernel − 1) conv.
+    assert_eq!(s.ssm_state_elements, 27 * 128 * 80 * 128);
+    assert_eq!(s.conv_state_elements, 27 * (10240 + 2 * 8 * 128) * 3);
+    // KV per token only from the 4 attention layers.
+    assert_eq!(s.kv_elements_per_token, 4 * 2 * 8 * 128);
+    for g in &m.groups {
+        match g.attention {
+            lamport_core::model::Attention::Mamba2 { .. } => {
+                assert_eq!(g.attention.kv_elements_per_token(), 0);
+                assert_eq!(g.attention.flops_per_context_token(AttnMode::Decode), 0);
+                assert!(g.attention.state_flops_per_token() > 0);
+            }
+            lamport_core::model::Attention::None => {
+                assert_eq!(g.attention.state_elements(), (0, 0));
+                assert_eq!(g.attention.kv_elements_per_token(), 0);
+            }
+            _ => {}
+        }
+        assert!(g.single_norm);
+    }
+    // Per-request memory: state is constant in context, KV linear in it; the whole is linear in
+    // batch.
+    let per_req =
+        |ctx: u64| s.ssm_state_elements + s.conv_state_elements + ctx * s.kv_elements_per_token;
+    assert_eq!(
+        per_req(8192) - per_req(1024),
+        7168 * s.kv_elements_per_token
+    );
+    assert_eq!(
+        8 * per_req(4096),
+        8 * (s.ssm_state_elements + s.conv_state_elements) + 8 * 4096 * s.kv_elements_per_token
+    );
+}
+
+#[test]
+fn nemotron_h_rejects_unmodelled_configs() {
+    let moe = nemotron_h_config(256, 4, "M-E*", 512);
+    let e = ModelSpec::from_hf_config_str("e", &moe)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("hybrid_override_pattern"), "{e}");
+    let short = nemotron_h_config(256, 5, "M-M*", 512);
+    let e = ModelSpec::from_hf_config_str("s", &short)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("hybrid_override_pattern"), "{e}");
+    let biased = nemotron_h_config(256, 4, "M-M*", 512)
+        .replace(r#""mamba_proj_bias": false"#, r#""mamba_proj_bias": true"#);
+    let e = ModelSpec::from_hf_config_str("b", &biased)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("mamba_proj_bias"), "{e}");
+    let silu = nemotron_h_config(256, 4, "M-M*", 512).replace(
+        r#""mlp_hidden_act": "relu2""#,
+        r#""mlp_hidden_act": "silu""#,
+    );
+    let e = ModelSpec::from_hf_config_str("a", &silu)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("mlp_hidden_act"), "{e}");
+}
+
+#[test]
+fn nemotron_h_relu2_mlp_is_not_gated() {
+    // One '-' layer, h=256, I=512: untied emb + lm_head, final norm, one layer norm, and a
+    // non-gated relu² MLP of up + down = 2·h·I (a gated MLP would be 3·h·I).
+    let relu2 = nemotron_h_config(256, 1, "-", 512);
+    let total = ModelSpec::from_hf_config_str("r", &relu2)
+        .unwrap()
+        .summary()
+        .total_params;
+    assert_eq!(total, 2 * 131_072 * 256 + 256 + 256 + 2 * 256 * 512);
+    // A missing mlp_hidden_act is the transformers default, relu2.
+    let without = relu2.replace(r#""mlp_hidden_act": "relu2","#, "");
+    assert!(!without.contains("mlp_hidden_act"));
+    let total2 = ModelSpec::from_hf_config_str("m", &without)
+        .unwrap()
+        .summary()
+        .total_params;
+    assert_eq!(total, total2);
+}

@@ -723,7 +723,10 @@ class CostModel:
         total = 0.0
         if plan.tp > 1:
             alpha, beta = mv.level_for(plan.tp)
-            total += (1 if ep_moe else 2) * _allreduce(t_dev * h * ab, plan.tp, alpha, beta)
+            # One all-reduce after the mixer and one after a TP-sharded FFN (none with expert
+            # parallelism); a single-mixer hybrid layer (Nemotron-H) has only its own.
+            n = int(_has_attention(layer)) + int(_has_ffn(layer) and not ep_moe)
+            total += n * _allreduce(t_dev * h * ab, plan.tp, alpha, beta)
         if ep_moe:
             ep = self._ep_size(plan)
             alpha, beta = mv.level_for(ep)
@@ -1022,6 +1025,22 @@ def _freeze(placement: Mapping[str, Mapping[str, float]] | None) -> object:
     if placement is None:
         return None
     return tuple(sorted((c, tuple(sorted(f.items()))) for c, f in placement.items()))
+
+
+def _has_attention(layer: Layer) -> bool:
+    """The layer has a token mixer: KV, recurrent state or attention projections."""
+    return (
+        layer.kv_elements_per_token > 0
+        or layer.ssm_state > 0
+        or any(t.cls in ("attn_qkv", "attn_out") for t in layer.tensors)
+    )
+
+
+def _has_ffn(layer: Layer) -> bool:
+    """The layer has feed-forward work: a dense MLP or experts."""
+    return layer.moe is not None or any(
+        t.cls in ("mlp", "expert", "shared_expert") for t in layer.tensors
+    )
 
 
 def _allreduce(nbytes: float, n: int, alpha: float, beta: float) -> float:

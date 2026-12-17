@@ -12,6 +12,7 @@
 //! | MoE + chunked attention | `llama4` (its `text_config`), `llama4_text` |
 //! | Gated DeltaNet + gated attention + dense/MoE + MTP | `qwen3_next`, `qwen3_5` (its `text_config`), `qwen3_5_text`, `qwen3_5_moe` (its `text_config`), `qwen3_5_moe_text` |
 //! | GQA + sinks + MoE | `gpt_oss` |
+//! | Mamba-2 / GQA / relu² MLP hybrid, one mixer per layer | `nemotron_h` |
 //! | MLA + MoE + MTP | `deepseek_v2`, `deepseek_v3`, `kimi_k2` (DeepseekV3ForCausalLM) |
 
 use std::path::Path;
@@ -53,7 +54,7 @@ pub enum SpecError {
     },
 }
 
-const SUPPORTED: &str = "llama, mistral, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2";
+const SUPPORTED: &str = "llama, mistral, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, nemotron_h";
 
 /// The subset of HF config fields the adapters read.
 #[derive(Debug, Default, Deserialize)]
@@ -130,6 +131,17 @@ struct HfConfig {
     hidden_size_per_layer_input: Option<u32>,
     num_kv_shared_layers: Option<u32>,
     use_double_wide_mlp: Option<bool>,
+    // Nemotron-H (Mamba-2 hybrid)
+    hybrid_override_pattern: Option<String>,
+    mamba_num_heads: Option<u32>,
+    mamba_head_dim: Option<u32>,
+    n_groups: Option<u32>,
+    ssm_state_size: Option<u32>,
+    conv_kernel: Option<u32>,
+    use_conv_bias: Option<bool>,
+    mamba_proj_bias: Option<bool>,
+    use_bias: Option<bool>,
+    mlp_hidden_act: Option<String>,
 }
 
 /// The vision tower fields of a Gemma 3 config (`vision_config`, a SigLIP model).
@@ -218,6 +230,7 @@ fn group_layers(
                 window: None,
                 chunk: None,
                 extra_norms: false,
+                single_norm: false,
             }),
         }
     }
@@ -330,6 +343,7 @@ fn with_spans(groups: Vec<LayerGroup>, w: &[Span]) -> Vec<LayerGroup> {
                         && p.attention == g.attention
                         && p.ffn == g.ffn
                         && p.extra_norms == g.extra_norms
+                        && p.single_norm == g.single_norm
                         && p.window == window
                         && p.chunk == chunk
                         && p.end == i =>
@@ -402,6 +416,7 @@ fn dense_ffn(c: &HfConfig, bias: bool) -> Result<Ffn, SpecError> {
     Ok(Ffn::Dense {
         intermediate: req(c.intermediate_size, "intermediate_size")?,
         bias,
+        gated: true,
     })
 }
 
@@ -622,6 +637,7 @@ fn llama4(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
     let dense = Ffn::Dense {
         intermediate: req(c.intermediate_size_mlp, "intermediate_size_mlp")?,
         bias: false,
+        gated: true,
     };
     if let Some(bad) = c.moe_layers.iter().flatten().find(|&&i| i >= k.n_layers) {
         return Err(SpecError::Field {
@@ -638,6 +654,95 @@ fn llama4(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         (attention, if is_moe { moe } else { dense })
     });
     Ok((group_layers(layers, LayerRole::Decoder, 0), false))
+}
+
+/// Nemotron-H (NVIDIA Nemotron Nano v2): each layer holds one mixer behind one pre-norm, as
+/// `hybrid_override_pattern` spells it: `M` a Mamba-2 layer, `*` a GQA attention layer (explicit
+/// `head_dim`), `-` a non-gated relu² MLP (`up`, `down`). MoE (`E`) layers are not modelled.
+/// Embeddings untied by default.
+fn nemotron_h(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
+    let pattern = c
+        .hybrid_override_pattern
+        .as_deref()
+        .ok_or(SpecError::Field {
+            field: "hybrid_override_pattern",
+            message: "missing".into(),
+        })?;
+    if pattern.chars().count() != k.n_layers as usize {
+        return Err(SpecError::Field {
+            field: "hybrid_override_pattern",
+            message: format!(
+                "{} characters for {} layers",
+                pattern.chars().count(),
+                k.n_layers
+            ),
+        });
+    }
+    if c.mamba_proj_bias.unwrap_or(false) {
+        return Err(SpecError::Field {
+            field: "mamba_proj_bias",
+            message: "biased Mamba projections are not modelled".into(),
+        });
+    }
+    if c.use_bias.unwrap_or(false) {
+        return Err(SpecError::Field {
+            field: "use_bias",
+            message: "biased projections are not modelled".into(),
+        });
+    }
+    // Only relu² is known to pair with the non-gated (up, down) MLP; refuse anything else rather
+    // than guess its gating. A missing key means relu2, the transformers NemotronHConfig default.
+    let act = c.mlp_hidden_act.as_deref().unwrap_or("relu2");
+    if act != "relu2" {
+        return Err(SpecError::Field {
+            field: "mlp_hidden_act",
+            message: format!("{act:?} not supported (only relu2, a non-gated up/down MLP)"),
+        });
+    }
+    let heads = req(c.mamba_num_heads, "mamba_num_heads")?;
+    let groups = req(c.n_groups, "n_groups")?;
+    if heads % groups != 0 {
+        return Err(SpecError::Field {
+            field: "n_groups",
+            message: format!("{heads} mamba heads are not a multiple of {groups} groups"),
+        });
+    }
+    let mamba = Attention::Mamba2 {
+        heads,
+        head_dim: req(c.mamba_head_dim, "mamba_head_dim")?,
+        groups,
+        state: req(c.ssm_state_size, "ssm_state_size")?,
+        conv_kernel: req(c.conv_kernel, "conv_kernel")?,
+        conv_bias: c.use_conv_bias.unwrap_or(true),
+    };
+    let bias = c.attention_bias.unwrap_or(false);
+    let attn = k.gqa(bias, bias, false);
+    let mlp = Ffn::Dense {
+        intermediate: req(c.intermediate_size, "intermediate_size")?,
+        bias: c.mlp_bias.unwrap_or(false),
+        gated: false,
+    };
+    let layers = pattern
+        .chars()
+        .enumerate()
+        .map(|(i, ch)| match ch {
+            'M' => Ok((mamba, Ffn::None)),
+            '*' => Ok((attn, Ffn::None)),
+            '-' => Ok((Attention::None, mlp)),
+            other => Err(SpecError::Field {
+                field: "hybrid_override_pattern",
+                message: format!(
+                    "layer {i}: {other:?} not supported (M = Mamba-2, * = attention, - = MLP; \
+                     MoE 'E' layers are not modelled)"
+                ),
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut groups = group_layers(layers, LayerRole::Decoder, 0);
+    for g in &mut groups {
+        g.single_norm = true;
+    }
+    Ok((groups, false))
 }
 
 /// Qwen3-Next and Qwen3.5 (dense and MoE): Gated DeltaNet linear attention, with gated full
@@ -875,6 +980,7 @@ impl ModelSpec {
             "qwen3_next" | "qwen3_5_text" | "qwen3_5_moe_text" => qwen3_hybrid,
             "gpt_oss" => gpt_oss,
             "deepseek_v2" | "deepseek_v3" | "deepseek_v32" | "kimi_k2" => mla_moe,
+            "nemotron_h" => nemotron_h,
             _ => return Err(SpecError::Unsupported(model_type)),
         };
         let common = Common::from_config(&c)?;
