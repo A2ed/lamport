@@ -44,7 +44,12 @@ def test_gb200_nvl72_validates_and_matches_published_totals() -> None:
     # Per-device paths and tiers (fastest first).
     paths = {p["id"]: p for p in data["device"]["paths"]}
     tiers = {t["name"]: t for t in data["device"]["tiers"]}
-    assert [t["name"] for t in data["device"]["tiers"]] == ["hbm", "lpddr5x", "nvme"]
+    assert [t["name"] for t in data["device"]["tiers"]] == [
+        "hbm",
+        "lpddr5x",
+        "nvme",
+        "nvme_boot",
+    ]
     assert paths["hbm"]["read_bytes_per_s"] == pytest.approx(8e12)
     assert paths["nvlink_c2c"]["read_bytes_per_s"] == pytest.approx(450e9)
     assert paths["nvlink_c2c"]["write_bytes_per_s"] == pytest.approx(450e9)
@@ -63,7 +68,7 @@ def test_gb200_nvl72_validates_and_matches_published_totals() -> None:
     assert tiers["nvme"]["uses"] == ["scratch"]
     assert data["capabilities"]["decode_from_host"] is True
 
-    # Shared nodes reflect the 2-GPU-per-Superchip sharing ratio.
+    # Shared nodes reflect Superchip (2-GPU) sharing for LPDDR5X and BlueField-3 PCIe.
     nodes = {n["id"]: n for n in data["shared_nodes"]}
     assert nodes["grace_lpddr5x"]["devices"] == [0, 1]
     assert nodes["grace_lpddr5x"]["bytes_per_s"] == pytest.approx(14e12 / 36, rel=1e-10)
@@ -76,6 +81,39 @@ def test_gb200_nvl72_validates_and_matches_published_totals() -> None:
     assert peaks["fp8"] == pytest.approx(5e15)
     assert peaks["bf16"] == pytest.approx(2.5e15)
     assert peaks["fp32"] == pytest.approx(80e12)
+
+
+def test_gb200_nvl72_networking_and_boot_storage_specs() -> None:
+    """ConnectX-7 IB, BlueField-3 storage fabric, and M.2 boot NVMe match NVIDIA docs."""
+    data = machine.load(GB200).data
+    paths = {p["id"]: p for p in data["device"]["paths"]}
+    tiers = {t["name"]: t for t in data["device"]["tiers"]}
+    nodes = {n["id"]: n for n in data["shared_nodes"]}
+
+    assert set(paths) == {"hbm", "nvlink_c2c", "pcie_storage", "cx7_ib", "storage_roce"}
+    assert set(nodes) == {
+        "grace_lpddr5x",
+        "bluefield3_pcie",
+        "bluefield3_storage_nic",
+        "sn5600_storage_fabric",
+    }
+    assert tiers["nvme_boot"]["capacity_bytes"] == pytest.approx(480e9)
+    assert tiers["nvme_boot"]["read_bytes_per_s"] == pytest.approx(
+        32e9 * 4 * 128 / 130 / 8, rel=1e-12
+    )
+    assert tiers["nvme_boot"]["uses"] == ["scratch"]
+    assert paths["cx7_ib"]["read_bytes_per_s"] == pytest.approx(50e9)
+    assert paths["cx7_ib"]["write_bytes_per_s"] == pytest.approx(50e9)
+    assert paths["storage_roce"]["read_bytes_per_s"] == pytest.approx(25e9)
+    assert paths["storage_roce"]["via"] == [
+        "bluefield3_pcie",
+        "bluefield3_storage_nic",
+        "sn5600_storage_fabric",
+    ]
+    assert nodes["bluefield3_storage_nic"]["devices"] == [0, 1, 2, 3]
+    assert nodes["bluefield3_storage_nic"]["bytes_per_s"] == pytest.approx(50e9)
+    assert nodes["sn5600_storage_fabric"]["devices"] == "all"
+    assert nodes["sn5600_storage_fabric"]["bytes_per_s"] == pytest.approx(200e9)
 
 
 @pytest.mark.parametrize("mode", ["engine", "hal"])
