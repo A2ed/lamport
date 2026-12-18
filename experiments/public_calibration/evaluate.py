@@ -39,12 +39,15 @@ MACHINES = (
     "h100x8-nvlink", "h200x8-nvlink", "b200x8-nvlink",
     "mi300x8-xgmi", "mi325x8-xgmi", "mi355x8-xgmi",
 )  # fmt: skip
-SGLANG_MACHINES = ("a100x8-nvlink", "b200x8-nvlink", "h200x8-nvlink", "mi300x8-xgmi")
+SGLANG_MACHINES = (
+    "a100x8-nvlink", "b200x8-nvlink", "h200x8-nvlink", "mi300x8-xgmi", "mi355x8-xgmi",
+)  # fmt: skip
 # B200 ships since Qwen3-235B-A22B joined its corpus (13 non-DeepSeek TPOT points of 40):
 # held-out-model error 25%, against 55% with only four non-DeepSeek points.
 # H200 ships since Gemma 4 (12B, 26B-A4B, 31B) joined DeepSeek-R1 (21 TPOT points, 4 models):
 # held-out-run error 9%, held-out-model error 18% (against 38% uncalibrated).
-SGLANG_SHIPPED = frozenset({"b200x8-nvlink", "h200x8-nvlink", "mi300x8-xgmi"})
+# MI355X: Qwen3.5 and DeepSeek-R1, 55 TPOT points from 8 runs (22% run, 13% model).
+SGLANG_SHIPPED = frozenset({"b200x8-nvlink", "h200x8-nvlink", "mi300x8-xgmi", "mi355x8-xgmi"})
 # A100 has one SGLang model (Llama-3.1-70B, one source), so no held-out test: reproducible only. Its
 # external check is NVIDIA NIM's A100 rows (engine not stated), never fitted.
 SGLANG_EXTERNAL = frozenset({"a100x8-nvlink"})
@@ -178,6 +181,15 @@ def _stage2(
     }
 
 
+def _require_sglang_models(name: str, points: Sequence[public.Point]) -> None:
+    models = {p.model for p in points if p.machine == name and p.engine == "sglang" and _decode(p)}
+    if len(models) < 2:
+        raise ValueError(
+            f"{name}: need two SGLang models for held-out scoring. "
+            "Refresh the corpus with python experiments/public_calibration/fetch_inferencemax.py."
+        )
+
+
 def evaluate(
     name: str,
     fit_pts: list[public.Point],
@@ -188,6 +200,8 @@ def evaluate(
     base, sp, pr = _predictor(name)
     mine = [p for p in fit_pts if p.machine == name and p.engine == engine]
     pts, dropped = _usable([p for p in mine if _decode(p)], pr, sp)
+    if ship and engine == "sglang":
+        _require_sglang_models(name, pts)
     f = public.fit_points(ROOT, name, pts, PARAMS)
     f2, ttft = _stage2(name, base, mine, pts, f, ext)
     if ship:
@@ -327,13 +341,16 @@ def _print_tables(rows: Sequence[dict[str, Any]], label: str | None = None) -> N
 
 def main() -> int:
     fit_pts = public.load_corpus(CORPUS / "inferencemax.yaml")
-    sglang_pts = public.load_corpus(CORPUS / "sglang.yaml")
+    sglang_pts = fit_pts + public.load_corpus(CORPUS / "sglang.yaml")
+    # Catch stale downloads before overwriting any vLLM files. Recheck after feasibility filtering.
+    for name in sorted(SGLANG_SHIPPED):
+        _require_sglang_models(name, sglang_pts)
     ext = public.load_corpus(CORPUS / "nim.yaml") + public.load_corpus(CORPUS / "amd.yaml")
     rows = [evaluate(m, fit_pts, ext, ENGINE) for m in MACHINES]
     sglang_rows = [
         evaluate(
             m,
-            fit_pts + sglang_pts,
+            sglang_pts,
             ext if m in SGLANG_EXTERNAL else [],
             "sglang",
             ship=m in SGLANG_SHIPPED,
