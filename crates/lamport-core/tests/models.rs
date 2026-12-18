@@ -16,13 +16,15 @@ fn spec(name: &str) -> ModelSpec {
     ModelSpec::from_hf_config_path(config(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// Exact parameter counts: `total_size` from each checkpoint's `model.safetensors.index.json`
-/// at the pinned revision, divided by 2 bytes (BF16 checkpoints).
+/// Exact parameter counts: tensor bytes from the pinned checkpoint's index or single-file
+/// header, divided by 2 bytes (BF16 checkpoints).
 #[test]
 fn dense_and_moe_totals_are_exact() {
     for (name, total_size_bytes) in [
         ("llama-3.1-8b", 16_060_522_496_u64),
         ("llama-3.1-70b", 141_107_412_992),
+        // Single safetensors file, with no separate output weight for the tied head.
+        ("qwen3-0.6b-base", 1_192_099_840),
         ("qwen3-30b-a3b", 61_064_245_248),
         ("qwen3-32b", 65_524_246_528),
         ("qwen3-235b-a22b", 470_187_269_120),
