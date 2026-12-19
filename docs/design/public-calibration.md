@@ -180,20 +180,24 @@ Mean TPOT pins down decode, not prefill. A second stage fits **prefill compute e
 
 **When prefill efficiency ships.** A published TTFT always includes serving overhead. So the baseline a fitted prefill efficiency must beat is not the bare uncalibrated model, but the default efficiency with `t0` fitted. It ships for a machine only if it beats that baseline on **both** held-out tests. When a run or model is held out, stage 1 is refitted without it too, so neither stage ever sees the data it's scored on.
 
+**Robust to wild TTFT points.** A few published TTFTs are far off any compute model (queueing or a cold start the run didn't report), and least squares lets one of them drag `t0` and prefill efficiency for every other point. So stage 2, its held-out refits and the overhead-only baseline use a Huber loss (`fit_points(..., robust=True)`): iteratively reweighted least squares with tuning constant 1.345 on a residual scale of 1.4826 × the median absolute deviation (floored at 5%). A point more than 1.345 scales off gets weight 1.345 / |r/s|, and the sandwich covariance uses the same weights. Stage 1 (TPOT) is unchanged.
+
+**TPOT is preserved.** Mean TPOT mixes in prefill steps, so a prefill efficiency fitted to TTFT also moves decode accuracy. Prefill efficiency therefore ships only if it is also identified (its interval narrower than half the prior's) and the file as shipped keeps stage 1's in-sample TPOT median error at or below stage 1's own held-out-run TPOT error (so any TPOT shift stays within stage 1's held-out generalization spread, with no fixed threshold). `evaluate.py` prints these numbers for each machine.
+
 Median absolute TTFT error, concurrency ≤ 16. Each held-out column shows the fitted prefill efficiency, then the default efficiency with `t0` fitted in brackets:
 
 | Machine | Points | Uncalibrated | Held-out run | Held-out model | Prefill efficiency (95%) | `t0` | Shipped |
 |---|---|---|---|---|---|---|---|
-| 8× H100 | 54 | 67% | 27% (22%) | 62% (19%) | 0.42 [0.23, 0.76] | 31 ms | no |
-| 8× H200 | 68 | 63% | 40% (28%) | 87% (26%) | 0.36 [0.14, 0.89] | 39 ms | no |
-| 8× B200 | 104 | 77% | 18% (33%) | 26% (44%) | 0.29 [0.23, 0.36] | 29 ms | yes |
-| 8× MI300X | 70 | 75% | 16% (37%) | 22% (46%) | 0.20 [0.15, 0.27] | 36 ms | yes |
-| 8× MI325X | 64 | 71% | 12% (37%) | 36% (43%) | 0.19 [0.11, 0.32] | 28 ms | yes |
-| 8× MI355X | 94 | 78% | 43% (40%) | 51% (53%) | 0.16 [0.12, 0.22] | 30 ms | no |
+| 8× H100 | 54 | 59% | 20% (22%) | 36% (20%) | 0.41 [0.29, 0.58] | 25 ms | no |
+| 8× H200 | 68 | 61% | 17% (26%) | 30% (25%) | 0.41 [0.31, 0.55] | 25 ms | no |
+| 8× B200 | 104 | 77% | 19% (32%) | 26% (44%) | 0.30 [0.25, 0.35] | 30 ms | yes |
+| 8× MI300X | 70 | 71% | 12% (31%) | 19% (45%) | 0.23 [0.19, 0.27] | 27 ms | yes |
+| 8× MI325X | 64 | 68% | 20% (36%) | 18% (45%) | 0.23 [0.19, 0.27] | 19 ms | yes |
+| 8× MI355X | 94 | 78% | 35% (38%) | 51% (53%) | 0.19 [0.15, 0.25] | 30 ms | no |
 
 **What it shows:**
-- On MI300X and MI325X, vLLM prefill reaches about a fifth of peak, well below the default 0.75. Calibrating it reduces TTFT error on both holdouts. B200 reaches under a third.
-- On MI355X, since block-scaled formats run at their native FP4/FP8 peak (#64), the fitted prefill efficiency (0.16) no longer beats the default on held-out runs (43% against 40%), so it isn't shipped. MI355X TTFT is the weakest prediction here: 40–53% off.
+- On MI300X and MI325X, vLLM prefill reaches under a quarter of peak (0.23), well below the default 0.75. Calibrating it reduces TTFT error on both holdouts. B200 reaches 0.30.
+- On MI355X, since block-scaled formats run at their native FP4/FP8 peak (#64), the fitted prefill efficiency (0.19) beats the default only narrowly (35% against 38% held out by run, 51% against 53% by model), and shipping it would raise in-sample TPOT error from 10.9% to 14.2%, above stage 1's 12.3% held-out-run error, so it isn't shipped. MI355X TTFT is the weakest prediction here: 35–53% off.
 - On H100 and H200, Llama and gpt-oss call for opposite corrections. A fitted value transfers worse to the other model than the default does, so the default stays.
 
 On all three machines with fitted vLLM prefill, median in-sample TPOT error changes by less than two percentage points. AMD's end-to-end latency check, never fitted, is 5% off. The NIM page's TTFT is 47–49% off with `t0` included, against 57–59% uncalibrated. Serving overhead can vary with the stack.
@@ -216,16 +220,16 @@ Median absolute error (median signed error):
 
 | Machine | Runs | Output tokens/s per GPU: calibrated | uncalibrated | Median TTFT: calibrated | + serving overhead | Mean TPOT: calibrated |
 |---|---|---|---|---|---|---|
-| 8× H100 | 20 | **5%** (+5%) | 67% (+67%) | 44% (−44%) | 20% (−8%) | 5% (−5%) |
-| 8× H200 | 27 | **11%** (+11%) | 83% (+83%) | 43% (−43%) | 25% (−15%) | 9% (−9%) |
-| 8× B200 | 46 | **15%** (−11%) | 63% (+63%) | 41% (−41%) | 14% (−3%) | 18% (+14%) |
-| 8× MI300X | 29 | **13%** (−4%) | 115% (+115%) | 39% (−26%) | 18% (−7%) | 11% (+4%) |
-| 8× MI325X | 26 | **13%** (−6%) | 112% (+112%) | 36% (−16%) | 15% (+11%) | 11% (+6%) |
+| 8× H100 | 20 | **6%** (+6%) | 60% (+60%) | 44% (−44%) | 21% (−17%) | 5% (−5%) |
+| 8× H200 | 27 | **10%** (+10%) | 67% (+67%) | 43% (−43%) | 25% (−25%) | 8% (−8%) |
+| 8× B200 | 46 | **15%** (−10%) | 64% (+64%) | 42% (−42%) | 13% (−3%) | 17% (+12%) |
+| 8× MI300X | 29 | **12%** (−4%) | 113% (+113%) | 26% (−21%) | 16% (−1%) | 11% (+5%) |
+| 8× MI325X | 26 | **10%** (−2%) | 105% (+105%) | 21% (−18%) | 14% (+2%) | 10% (+3%) |
 | 8× MI355X | 38 | **10%** (+2%) | 87% (+87%) | 44% (−44%) | 12% (−10%) | 10% (−0%) |
 
 **What it shows:**
-- **Median absolute throughput error ranges from 5% to 15%** across machines with the public calibrations. Without calibration, median signed error ranges from +63% to +115%.
-- **TTFT under load has a median absolute error of 12–25%** after adding the per-request serving overhead. Median signed error is negative on five machines and +11% on MI325X.
+- **Median absolute throughput error ranges from 6% to 15%** across machines with the public calibrations. Without calibration, median signed error ranges from +60% to +113%.
+- **TTFT under load has a median absolute error of 12–25%** after adding the per-request serving overhead. Median signed error is negative on five machines and +2% on MI325X.
 - For a TTFT-bound `lamport pd` plan, allow a margin or validate with `lamport bench`.
 
 Six runs were skipped because their batch doesn't fit Lamport's KV reserve at that concurrency; the engine queues requests instead.

@@ -501,6 +501,24 @@ def _sigma(r: np.ndarray, k: int) -> float:
     return max(math.sqrt(float(r @ r) / dof), 0.05)
 
 
+# Huber's tuning constant: 95% efficiency at the Gaussian, in units of the robust scale.
+HUBER_C = 1.345
+
+
+def _mad_scale(r: np.ndarray) -> float:
+    """Robust residual scale: 1.4826 x the median absolute deviation (the Gaussian sd when the
+    residuals are Gaussian), floored at 5% like ``_sigma``."""
+    med = float(np.median(r))
+    return max(float(np.median(np.abs(r - med))) * 1.4826, 0.05)
+
+
+def _huber_weights(r: np.ndarray, s: float) -> np.ndarray:
+    """IRLS weights of the Huber loss: 1 within ``HUBER_C`` scales, ``HUBER_C / |r/s|`` beyond."""
+    u = np.abs(r) / s
+    w: np.ndarray = np.where(u <= HUBER_C, 1.0, HUBER_C / np.maximum(u, 1e-12))
+    return w
+
+
 def fit_points(
     root: str | Path,
     machine_name: str,
@@ -509,8 +527,13 @@ def fit_points(
     *,
     iterations: int = 40,
     fixed: Mapping[str, float] | None = None,
+    robust: bool = False,
 ) -> Fit:
-    """Fit ``names`` for one machine to ``pts`` (all on that machine), holding ``fixed``."""
+    """Fit ``names`` for one machine to ``pts`` (all on that machine), holding ``fixed``.
+
+    ``robust``: Huber loss by iteratively reweighted least squares, on a MAD residual scale, so
+    a few wild points (a TTFT dominated by queueing the model leaves out) pull the fit less;
+    intervals use the same weights."""
     root = Path(root)
     if any(p.machine != machine_name for p in pts):
         raise ValueError("every point must be on the machine being fitted")
@@ -524,20 +547,28 @@ def fit_points(
     x0 = sp.start.copy()
     uncal = tuple(pr.predict(p, x0) for p in pts)
 
-    def stacked(zz: np.ndarray, s: float) -> np.ndarray:
+    def stacked(zz: np.ndarray, s: float, sw: np.ndarray | None = None) -> np.ndarray:
         r, prior = _residuals(pr, pts, zz)
-        return np.concatenate([r / s, prior])
+        return np.concatenate([r / s if sw is None else sw * r / s, prior])
 
-    s = _sigma(np.array([math.log(u / p.value) for u, p in zip(uncal, pts, strict=True)]), 0)
+    r0 = np.array([math.log(u / p.value) for u, p in zip(uncal, pts, strict=True)])
+    # Robust: weights held within an LM step, refreshed (with the scale) after each.
+    w: np.ndarray | None = None
+    if robust:
+        s = _mad_scale(r0)
+        w = _huber_weights(r0, s)
+    else:
+        s = _sigma(r0, 0)
     lam = 1e-2
     for _ in range(iterations):
-        f0 = stacked(z, s)
-        jac = _jacobian(functools.partial(stacked, s=s), z, f0, sp)
+        sw = None if w is None else np.sqrt(w)
+        f0 = stacked(z, s, sw)
+        jac = _jacobian(functools.partial(stacked, s=s, sw=sw), z, f0, sp)
         g = jac.T @ f0
         h = jac.T @ jac
         while True:
             dz = -np.linalg.solve(h + lam * np.diag(np.diag(h) + 1e-12), g)
-            f1 = stacked(z + dz, s)
+            f1 = stacked(z + dz, s, sw)
             if f1 @ f1 < f0 @ f0:
                 z, lam = z + dz, max(lam / 3, 1e-6)
                 break
@@ -545,19 +576,25 @@ def fit_points(
             if lam > 1e8:
                 break
         r, _ = _residuals(pr, pts, z)
-        s_new = _sigma(r, k)
+        if robust:
+            s_new = _mad_scale(r)
+            w = _huber_weights(r, s_new)
+        else:
+            s_new = _sigma(r, k)
         if lam > 1e8 or (np.max(np.abs(dz)) < 1e-5 and abs(s_new - s) < 1e-4):
             s = s_new
             break
         s = s_new
-    est, pred = _estimates(pr, pts, z, s)
+    est, pred = _estimates(pr, pts, z, s, w)
     return Fit(machine_name, est, tuple(pts), pred, uncal,
                len({p.source.url for p in pts}))  # fmt: skip
 
 
 def _estimates(
-    pr: Predictor, pts: Sequence[Point], z: np.ndarray, s: float
+    pr: Predictor, pts: Sequence[Point], z: np.ndarray, s: float, w: np.ndarray | None = None
 ) -> tuple[tuple[Estimate, ...], tuple[float, ...]]:
+    """Estimates and intervals at ``z``; ``w`` are per-point IRLS weights (a robust fit), which
+    weight the information (bread) and each point's score (meat) alike."""
     sp = pr.sp
     k = len(sp.names)
     x = _from_z(sp, z)
@@ -568,12 +605,13 @@ def _estimates(
         return _residuals(pr, pts, zz)[0]
 
     jr = _jacobian(res, z, r, sp)
+    jw = jr if w is None else jr * w[:, None]
     prior_prec = np.eye(k) / math.log(PRIOR_FACTOR) ** 2
-    bread = np.linalg.inv(jr.T @ jr / s**2 + prior_prec)
+    bread = np.linalg.inv(jw.T @ jr / s**2 + prior_prec)
     # Cluster-robust meat: score contributions summed within each source.
     clusters: dict[str, np.ndarray] = {}
     for i, p in enumerate(pts):
-        g = jr[i] * r[i] / s**2
+        g = jw[i] * r[i] / s**2
         clusters[p.source.url] = clusters.get(p.source.url, np.zeros(k)) + g
     n_c = len(clusters)
     meat = sum((np.outer(g, g) for g in clusters.values()), np.zeros((k, k)))
@@ -619,10 +657,12 @@ def leave_one_source_out(
     *,
     fixed: Mapping[str, float] | None = None,
     fixed_for: Callable[[str], Mapping[str, float]] | None = None,
+    robust: bool = False,
 ) -> list[HeldOut]:
     """Predict each source's points from a fit to all other sources on the machine. Held
     parameters are ``fixed``, or ``fixed_for(url)`` (e.g. stage-1 values fitted without that
-    source, so no stage sees it). "Uncalibrated" is every default, with no serving overhead."""
+    source, so no stage sees it). "Uncalibrated" is every default, with no serving overhead.
+    ``robust`` is passed to each fit (see ``fit_points``)."""
     root = Path(root)
     base = machine.load(root / "machines" / f"{machine_name}.yaml").data
     sp_unc = space(base, [n for n in names if n != "t0"])
@@ -634,7 +674,7 @@ def leave_one_source_out(
         fx = fixed_for(url) if fixed_for is not None else fixed
         sp = space(base, names, fx)
         if rest:
-            f = fit_points(root, machine_name, rest, names, fixed=fx)
+            f = fit_points(root, machine_name, rest, names, fixed=fx, robust=robust)
             x = np.array([e.value for e in f.estimates])
         else:
             x = sp.start
