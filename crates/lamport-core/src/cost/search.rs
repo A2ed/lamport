@@ -98,7 +98,7 @@ pub struct SearchResult {
     pub ties: Vec<Placed>,
     /// Candidate splits.
     pub candidates: usize,
-    /// Splits placed with the MILP.
+    /// Splits placed with the MILP in search order, excluding discarded lookahead.
     pub placed: usize,
     /// Splits pruned by a bound.
     pub pruned: usize,
@@ -945,11 +945,29 @@ impl CostModel<'_> {
                 }
             }
         } else {
-            for (idx, (bound, _, plan)) in scored.into_iter().enumerate() {
+            // One caller and at most two neighbours bound memory and speculative work.
+            let workers = if n > 1 && prune && space.stages == Stages::Rebalanced && tie_band > 0.0
+            {
+                std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(2))
+            } else {
+                0
+            };
+            let mut window = Lookahead {
+                cm: self,
+                state,
+                mode,
+                workers,
+                ready: std::collections::VecDeque::new(),
+            };
+            let mut splits = scored.into_iter();
+            while let Some((bound, _, plan)) = splits.next() {
+                // Consume a slot even on a pruning or error path. Recheck *all*
+                // original bounds against the incumbent in scored order.
+                let ready = window.advance();
                 let inc = if let (true, Some(b)) = (prune, &best) {
                     let lim = b.step.tpot * (1.0 + tie_band) * (1.0 - 1e-9);
                     if bound >= lim {
-                        pruned += n - idx;
+                        pruned += 1 + splits.len();
                         break;
                     }
                     Some(lim)
@@ -966,6 +984,8 @@ impl CostModel<'_> {
                     Err(e) => return Err(e),
                 };
                 let exact = space.stages == Stages::Exact && plan.pp > 1;
+                // Without an incumbent, use the already computed split bound as a hint.
+                let mut estimate = bound;
                 if let Some(lim) = inc
                     && !exact
                 {
@@ -990,6 +1010,7 @@ impl CostModel<'_> {
                             &[div_down(total, f64::from(plan.pp))],
                             total,
                         )?;
+                        estimate = lp;
                         if lp >= lim {
                             pruned += 1;
                             continue;
@@ -999,7 +1020,15 @@ impl CostModel<'_> {
                         continue;
                     }
                 }
-                let r = match ctx.place_for_stages(&plan, &gst) {
+                let result = if let Some(p) = ready {
+                    Ok(Some(p))
+                } else if workers > 0 && !splits.as_slice().is_empty() {
+                    let limit = (estimate * (1.0 + tie_band)).min(inc.unwrap_or(f64::INFINITY));
+                    window.place(&ctx, &plan, &gst, splits.as_slice(), limit)
+                } else {
+                    ctx.place_for_stages(&plan, &gst)
+                };
+                let r = match result {
                     Ok(r) => r,
                     Err(CostError::Plan(_)) => continue,
                     Err(e) => return Err(e),
@@ -1064,6 +1093,69 @@ impl CostModel<'_> {
             candidates: n,
             placed,
             pruned,
+        })
+    }
+}
+
+/// Initial placements in a small window of consecutive splits. An LP estimate
+/// suggests which *work to start*, never whether a plan can be discarded.
+/// In particular an even-stage LP need not bound the rebalanced plan.
+struct Lookahead<'c, 'a> {
+    cm: &'c CostModel<'a>,
+    state: &'c State,
+    mode: Mode,
+    workers: usize,
+    ready: std::collections::VecDeque<Option<Placed>>,
+}
+
+impl Lookahead<'_, '_> {
+    /// The front belongs to the current split, even if a new incumbent will prune it.
+    fn advance(&mut self) -> Option<Placed> {
+        self.ready.pop_front().flatten()
+    }
+
+    fn place(
+        &mut self,
+        ctx: &PlacementContext<'_, '_>,
+        plan: &Plan,
+        gst: &State,
+        rest: &[(f64, usize, Plan)],
+        limit: f64,
+    ) -> Result<Option<Placed>, CostError> {
+        // HiGHS owns a thread-local scheduler. Avoid multiplying extra solvers
+        // for callers already searching in parallel. Never wait for this lock.
+        static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let current = || ctx.place_for_stages(plan, gst);
+        if !self.ready.is_empty() || rest.first().is_none_or(|x| x.0 >= limit) {
+            return current();
+        }
+        let Ok(_permit) = WINDOW.try_lock() else {
+            return current();
+        };
+        let (cm, state, mode) = (self.cm, self.state, self.mode);
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for (lb, _, next) in rest.iter().take(self.workers) {
+                if *lb >= limit
+                    || !matches!(cm.lp_bound(next, state, mode), Ok(Some(lp)) if lp < limit)
+                {
+                    break;
+                }
+                let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    cm.place(next, &group_state(state, next), mode)
+                }) else {
+                    break;
+                };
+                jobs.push(job);
+            }
+            let result = current();
+            // Keep successes in input order. If a worker failed, the normal
+            // path still decides whether to solve that split and report errors.
+            for job in jobs {
+                self.ready
+                    .push_back(job.join().ok().and_then(Result::ok).flatten());
+            }
+            result
         })
     }
 }
@@ -1469,6 +1561,63 @@ mod tests {
                 "main prunes boundary candidate via 1e-9 margin"
             );
             assert_eq!(got_b.ties.len(), want_b.ties.len());
+        }
+    }
+
+    #[test]
+    fn rebalanced_lookahead_replays_pruning_and_full_ties() {
+        // An even split spills its head to host memory. Rebalancing it can
+        // tighten the incumbent *after* work on a neighbour has started.
+        let m = two_tier_machine(4, 30e9, 1e12, 1e10, 1e6);
+        let inv = homogeneous_inventory(4, 5_000_000_000, 7_500_000, 1_000, true);
+        let cm = CostModel::new(
+            &inv,
+            &m,
+            Calib {
+                c0_s: 0.0,
+                c1_s: 0.0,
+                overhead_layer_s: 0.0,
+                reserve_fraction: std::collections::BTreeMap::new(),
+                ..Calib::default()
+            },
+        );
+        let base = Plan {
+            weight_format: NumFormat::Bf16,
+            kv_format: NumFormat::Bf16,
+            ..Plan::default()
+        };
+        let state = State {
+            contexts: vec![1.0; 4],
+            ..State::default()
+        };
+        let space = SplitSpace {
+            groups: vec![1, 2, 4],
+            stages: Stages::Rebalanced,
+            ..SplitSpace::new(4)
+        };
+        for band in [1e-6, DEFAULT_TIE_BAND, 5.0] {
+            let want = main_search_reference(&cm, &base, &state, &space, Mode::Hal, true, band);
+            let got = cm
+                .search_with_ties(&base, &state, &space, Mode::Hal, true, band)
+                .expect("search");
+            assert_eq!(
+                (got.candidates, got.placed, got.pruned),
+                (want.candidates, want.placed, want.pruned)
+            );
+            assert_eq!(got.ties.len(), want.ties.len());
+            assert!(got.best.is_some());
+            if band < DEFAULT_TIE_BAND {
+                assert!(got.pruned > 0);
+            } else if band > DEFAULT_TIE_BAND {
+                assert!(got.ties.len() >= 2);
+            }
+            let actual = got.best.iter().chain(&got.ties);
+            let expected = want.best.iter().chain(&want.ties);
+            for (a, b) in actual.zip(expected) {
+                assert_eq!(a.plan, b.plan);
+                assert_eq!(a.step, b.step);
+                assert_eq!(a.objective_s.to_bits(), b.objective_s.to_bits());
+            }
         }
     }
 
