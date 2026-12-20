@@ -26,6 +26,7 @@ from lamport import (
     planner,
     public,
     report,
+    residency,
     serve,
     silicon,
     sizing,
@@ -143,6 +144,40 @@ def _lora(args: argparse.Namespace) -> dict[str, int] | None:
     return {"adapters": args.max_loras, "rank": args.max_lora_rank}
 
 
+def _mix_args(args: argparse.Namespace) -> tuple[list[tuple[str, float]], str | None] | None:
+    """``--mix``: the parsed mix and which entry is ``--model``; None without ``--mix``."""
+    if not args.mix:
+        return None
+    mix = residency.parse_mix(args.mix)
+    focus = next((p for p, _ in mix if residency.same_model(p, args.model)), None)
+    if focus is None:
+        raise ValueError("--model must be one of the --mix models")
+    return mix, focus
+
+
+def _reconfig_s(args: argparse.Namespace) -> float | None:
+    return None if args.reconfig_ms is None else args.reconfig_ms / 1e3
+
+
+def _plan_mix(args: argparse.Namespace) -> None:
+    """``plan --mix``: each model of the mix planned on the machine's hot tier, with its
+    switch-in time. A plan sizes one model; the shared machine is sized by ``pd --mix``."""
+    got = _mix_args(args)
+    if got is None:
+        return
+    mix, focus = got
+    kw = dict(concurrency=args.concurrency, context=args.context, workload=args.workload,
+              weight_format=args.weights, kv_format=args.kv, mode="hal")  # fmt: skip
+    rows, note = residency.plan_mix(mix, args.machine, kw, reconfig_s=_reconfig_s(args),
+                                    focus=focus)  # fmt: skip
+    print(residency.plan_mix_report(rows, note, machine.load(args.machine).data["name"]))
+    path = Path(args.output).with_suffix(".mix.json")
+    m = machine.load(args.machine)
+    _write_json(str(path), {"machine": {"path": str(args.machine), "sha256": m.sha256},
+                            "models": [r.__dict__ for r in rows], "reconfig": note})  # fmt: skip
+    print(f"wrote {path}")
+
+
 def _plan_checked(args: argparse.Namespace) -> int:
     result = planner.plan(
         args.model,
@@ -239,6 +274,7 @@ def _plan_checked(args: argparse.Namespace) -> int:
             )
     Path(args.output).write_text(json.dumps(ir, indent=2), encoding="utf-8")
     print(f"wrote {args.output}")
+    _plan_mix(args)
     if args.export:
         Path(args.export).write_text(json.dumps(result["export"], indent=2), encoding="utf-8")
         print(f"wrote {args.export}")
@@ -1471,8 +1507,51 @@ def _pd_formats(args: argparse.Namespace) -> dict[str, Any]:
     return formats
 
 
+def _pd_shared_refusal(args: argparse.Namespace) -> str | None:
+    """Why ``lamport pd --mix`` can't run with these flags, or None."""
+    for flag, why in (
+        ("decode_machine", "--decode-machine (the mix is placed on one machine)"),
+        ("tail", "--tail (the waits are means; no P99 for a shared machine yet)"),
+        ("simulate", "--simulate (the serving simulator models one model)"),
+        ("engine", "--engine (launch files are per model)"),
+        ("deployment", "--deployment (a record of one model's layout)"),
+        ("target_rps", "--target-rps"),
+    ):
+        if getattr(args, flag):
+            return f"--mix does not combine with {why}"
+    return None
+
+
+def _pd_shared(args: argparse.Namespace, formats: dict[str, Any]) -> int:
+    """``lamport pd --mix``: size the mix as a whole on one machine."""
+    why = _pd_shared_refusal(args)
+    if why:
+        print(f"lamport pd: {why}", file=sys.stderr)
+        return 2
+    try:
+        mix, focus = _mix_args(args) or ([], None)
+        kw = dict(formats=formats, chunk=args.chunk, budget=args.budget,
+                  max_model_len=args.max_model_len, calibration=args.calibration)  # fmt: skip
+        res = residency.size_mix(
+            mix, args.machine, args.workload,
+            ttft_target_s=args.ttft_target_ms / 1e3 if args.ttft_target_ms else None,
+            tpot_target_s=args.tpot_target_ms / 1e3 if args.tpot_target_ms else None,
+            sizer_kwargs=kw, reconfig_s=_reconfig_s(args), focus=focus,
+        )  # fmt: skip
+    except (ValueError, bench.BenchError, OSError) as e:
+        print(f"lamport pd: {e}", file=sys.stderr)
+        return 2
+    print(residency.report(res))
+    if args.output:
+        _write_json(args.output, res.to_json())
+        print(f"wrote {args.output}")
+    return 0
+
+
 def _pd(args: argparse.Namespace) -> int:
     formats = _pd_formats(args)
+    if args.mix:
+        return _pd_shared(args, formats)
     if args.decode_machine:
         return _pd_hetero(args, formats)
     for flag in ("decode_calibration", "link_bytes_per_s", "target_rps", "decode_prices",
@@ -1582,6 +1661,26 @@ def _add_afd_parser(sub: Any) -> None:
     p.set_defaults(func=_afd)
 
 
+def _add_mix_args(p: argparse.ArgumentParser, *, sizes: bool) -> None:
+    g = p.add_argument_group(
+        "multi-model residency",
+        "several models on one machine whose device keeps only the active model in its hot "
+        "tier (device.multi_model; SN40L). Switching to a model costs its weights over the "
+        "store tier's bandwidth plus reconfig_ns",
+    )
+    g.add_argument("--mix", action="append", metavar="MODEL=SHARE",
+                   help="a model of the mix and its share of requests (repeatable; include "
+                   "--model). " + ("Sizes the mix as a whole: the machine is shared, each "
+                   "model's wait for the server comes out of its TTFT, and the output gives the "
+                   "total rate, each model's tier footprint, and which models do not run at "
+                   "all" if sizes else "Plans each model on the hot tier and reports its "
+                   "footprint, switch-in time and cold-start TTFT (pd --mix sizes the mix)")
+                   )  # fmt: skip
+    g.add_argument("--reconfig-ms", type=float,
+                   help="what-if: reconfiguration time per model switch, when the machine file "
+                   "has none or to test another value (reported as assumed)")  # fmt: skip
+
+
 def _add_pd_parser(sub: Any) -> None:
     p = sub.add_parser(
         "pd", help="size prefill and decode pools: disaggregate or colocate, and how many devices"
@@ -1683,6 +1782,7 @@ def _add_pd_parser(sub: Any) -> None:
         help="colocated token budget per step (vLLM max-num-batched-tokens)",
     )
     p.add_argument("--max-model-len", type=int, help="drop requests longer than this")
+    _add_mix_args(p, sizes=True)
     p.add_argument(
         "--simulate",
         type=int,
@@ -1936,6 +2036,7 @@ def _add_plan_parser(sub: Any) -> None:
         help="search every division of layers among pipeline stages, exactly and jointly with "
         "placement (seconds on dense models, minutes on large MoE models)",
     )
+    _add_mix_args(p, sizes=False)
     p.set_defaults(func=_plan)
 
 
