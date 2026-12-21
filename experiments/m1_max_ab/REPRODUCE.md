@@ -6,6 +6,7 @@ Apple Silicon, MLX and model weights.
 
 ```sh
 python experiments/hackathon/score.py bench experiments/m1_max_ab/ab.json
+python experiments/m1_max_ab/provenance.py
 python experiments/m1_max_ab/replay.py
 pytest -q experiments/m1_max_ab
 ```
@@ -87,8 +88,16 @@ measurement. Archive the JSONL first. Pass its public commit and UTC capture
 date to `corpus.py` for source attribution. Change the source repository there
 if publishing your own recapture.
 
-To reproduce my fit, use my published training file and the command in the
-report. The only tool from the earlier PR is its fitter. Build
+To reproduce my fit in a clean work directory, use these commands in place
+of the fresh capture. Skip the copy if you are fitting your own data and
+replace the revision and date with those of your published capture.
+
+```sh
+cp "$exp/training.jsonl" .
+offline python "$exp/corpus.py" d4e7456c1da5f599cdc8cc9b60ef6806517327f3 2026-12-21 >corpus.json
+```
+
+The only tool from the earlier PR is its fitter. Build
 [revision cba0366](https://github.com/A2ed/lamport/tree/cba03668774cec745f3a32f0ccf0ef68eb7fb3fd)
 in a separate checkout with the same Lamport setup commands. Set `fitter` to
 that checkout's absolute `.venv/bin/lamport` path. The original base fitter
