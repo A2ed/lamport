@@ -18,6 +18,7 @@ MODEL = "qwen3-0.6b-base"
 MACHINE_FILE = ROOT / "machines" / f"{MACHINE}.yaml"
 CONFIG = ROOT / "models" / MODEL / "config.json"
 ENGINE = "0.32.2 (MLX 0.33.0)"
+RAW = "https://github.com/A2ed/lamport/blob/a716c83dae0270aa622db256a730dfaee30d7274/experiments/m1_max"
 ENVIRONMENT = f"macOS 27.0.1, Metal, MLX-LM {ENGINE}, FP16 weights and KV, synchronous decode"
 
 
@@ -123,7 +124,7 @@ def main():
     args.out.mkdir(exist_ok=True, parents=True)
     csv_path = args.raw / f"{args.split}.csv"
     groups = observations(csv_path, args.split)
-    source = args.url or csv_path.name
+    source = args.url or (f"{RAW}/{csv_path.name}" if args.raw == HERE else csv_path.name)
     corpus = args.out / f"{args.split}.yaml"
     save(corpus, {"points": [point(args.split, k, v, source) for k, v in groups.items()]})
     points = public.load_corpus(corpus)

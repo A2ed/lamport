@@ -2,13 +2,15 @@
 
 import csv
 import itertools
+import json
 from collections import Counter
 from pathlib import Path
 
 import pytest
+import yaml
 from design import FIELDS, GRID, STEPS, plan
 from probe import DENSE, TRIALS, dense_peak, read_samples
-from replay import observations
+from replay import RAW, observations, point
 
 HERE = Path(__file__).resolve().parent
 
@@ -80,3 +82,21 @@ def test_reject_damaged_capture(tmp_path, fault):
         csv.writer(out).writerows([FIELDS, *rows])
     with pytest.raises(ValueError):
         observations(path, "heldout")
+
+
+def test_published_corpus_matches_every_cell():
+    data = observations(HERE / "heldout.csv", "heldout")
+    expected = [point("heldout", k, v, f"{RAW}/heldout.csv") for k, v in data.items()]
+    assert yaml.safe_load((HERE / "heldout.yaml").read_text(encoding="utf-8")) == {
+        "points": expected
+    }
+    assert observations(HERE / "fit.csv", "fit").keys().isdisjoint(data)
+
+
+def test_shipped_probe_matches_fit():
+    raw = json.loads((HERE / "probe.json").read_text(encoding="ascii"))
+    rows = read_samples(raw)
+    fit = yaml.safe_load((HERE / "m1-max-24.calib.yaml").read_text(encoding="utf-8"))
+    value = fit["tier_read_bytes_per_s"]["unified"]
+    assert value["n"] == len(rows)
+    assert value["value"] == pytest.approx(sum(r["bytes"] / r["seconds"] for r in rows) / len(rows))
