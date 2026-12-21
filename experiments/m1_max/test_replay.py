@@ -1,12 +1,14 @@
 """CPU-only protocol and reproduction checks."""
 
+import csv
 import itertools
 from collections import Counter
 from pathlib import Path
 
 import pytest
-from design import GRID, plan
+from design import FIELDS, GRID, STEPS, plan
 from probe import DENSE, TRIALS, dense_peak, read_samples
+from replay import observations
 
 HERE = Path(__file__).resolve().parent
 
@@ -45,3 +47,36 @@ def test_read_units():
     assert len(runs) == 3 * TRIALS
     for row in runs:
         assert row["bytes"] / row["seconds"] == pytest.approx(256e9)
+
+
+def test_batch_step_is_not_divided_by_concurrency(tmp_path):
+    path = tmp_path / "times.csv"
+    with path.open("w", newline="", encoding="ascii") as out:
+        writer = csv.writer(out)
+        writer.writerow(FIELDS)
+        for run in plan("fit"):
+            writer.writerow([*run, STEPS, STEPS * 1_000_000])
+    data = observations(path, "fit")
+    assert data[2, 64] == data[8, 384] == [0.001] * 12
+    with pytest.raises(ValueError, match="invalid run"):
+        observations(path, "heldout")
+
+
+@pytest.mark.parametrize("fault", ["omitted", "extra", "swapped", "missing_step", "zero_time"])
+def test_reject_damaged_capture(tmp_path, fault):
+    rows = [[*run, STEPS, 100] for run in plan("heldout")]
+    if fault == "omitted":
+        rows.pop()
+    elif fault == "extra":
+        rows.append(rows[0])
+    elif fault == "swapped":
+        rows[0], rows[1] = rows[1], rows[0]
+    elif fault == "missing_step":
+        rows[0][-2] -= 1
+    else:
+        rows[0][-1] = 0
+    path = tmp_path / "times.csv"
+    with path.open("w", newline="", encoding="ascii") as out:
+        csv.writer(out).writerows([FIELDS, *rows])
+    with pytest.raises(ValueError):
+        observations(path, "heldout")
