@@ -1,4 +1,4 @@
-"""Issue one stock bench ab invocation at a time. Keep the raw chronological roles."""
+"""Issue one stock bench ab invocation at a time. Store results in scorer order."""
 
 import argparse
 import json
@@ -47,7 +47,7 @@ def command(row):
 
 
 def run(index):
-    from replay import verify_pair
+    from replay import orient_capture, verify_pair
 
     plan = serve.load(LAUNCH)
     if check_launches(plan) != serve.load(BASELINE):
@@ -64,7 +64,13 @@ def run(index):
     argv = command(row)
     print(shlex.join(argv), flush=True)
     subprocess.run(argv, check=True)
-    verify_pair(json.loads(path.read_bytes()), row)
+    captured = json.loads(path.read_bytes())
+    doc = orient_capture(captured, row)
+    verify_pair(doc, row)
+    if doc is not captured:
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(doc, indent=2) + "\n")
+        temp.replace(path)
 
 
 if __name__ == "__main__":

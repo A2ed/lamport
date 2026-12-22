@@ -98,9 +98,12 @@ for multiple endpoints. The p99 estimates are sensitive to a handful of
 requests per arm.
 
 The [protocol](PROTOCOL.md) fixes the orders, inputs and scoring run.
-`DP` means default first. In the raw `PD` files the field `baseline`
-contains P, and `plan` contains D. [Replay](replay.py) checks every native
-comparison and recomputes all ratios and intervals with D as denominator.
+`DP` means default first and `PD` means plan first. In every published file
+`baseline` is the engine default and `plan` sets `--max-num-seqs 8`.
+For pair2, pair3 and burst2, I swapped the chronological arms after capture
+and recomputed the comparison from unchanged records. These files retain
+`launch_order: "PD"`. [Replay](replay.py) verifies the order against the
+protocol and recomputes every comparison with D as denominator.
 The stock bootstrap seed is zero. Prompt seeds are 21081 at eight clients
 and 21082 at sixteen.
 

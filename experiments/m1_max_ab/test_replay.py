@@ -7,7 +7,7 @@ from design import DEFAULT, PAIRS, PLAN, URL
 from lamport import bench
 from pairs import command
 from prepare import MODEL
-from replay import verify_pair
+from replay import orient_capture, verify_pair
 
 
 def fake_arm(label, scale, clients=8, seed=21081):
@@ -47,7 +47,17 @@ def test_pair_orientation(index):
     assert ("--baseline" in command(spec)) == (order == "PD")
     raw_ratio = doc["comparison"]["metrics"]["output_tok_s"]["ratio"]
     assert raw_ratio == pytest.approx(2 if order == "DP" else 0.5)
-    result = verify_pair(doc, spec)
+    canonical = orient_capture(doc, spec)
+    assert canonical["comparison"]["metrics"]["output_tok_s"]["ratio"] == pytest.approx(2)
+    if order == "PD":
+        assert canonical["baseline"] is doc["plan"]
+        assert canonical["plan"] is doc["baseline"]
+        with pytest.raises(ValueError, match="launch"):
+            verify_pair(doc, spec)
+        with pytest.raises(ValueError, match="launch order"):
+            verify_pair(dict(canonical, launch_order="DP"), spec)
+    result = verify_pair(canonical, spec)
+    assert result["order"] == order
     assert result["ratio"] == pytest.approx(2)
     assert result["D"]["peak"] == result["P"]["peak"] == clients
 

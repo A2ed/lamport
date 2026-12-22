@@ -26,17 +26,31 @@ def arm(data, label, cell):
     }
 
 
+def orient_capture(doc, spec):
+    """Convert a chronological bench ab capture to scorer roles exactly once."""
+    if spec[1] == "DP":
+        return doc
+    plan, default = doc["baseline"], doc["plan"]
+    if bench.compare(plan, default) != doc["comparison"]:
+        raise ValueError("bad chronological comparison")
+    result = dict(doc, baseline=default, plan=plan, launch_order="PD")
+    result["comparison"] = bench.compare(default, plan)
+    verify_pair(result, spec)
+    return result
+
+
 def verify_pair(doc, spec):
     name, order, clients, seed = spec
     cell = Cell(clients, 512, 64, 128, seed)
     if doc["requests_from"] != {"prompt_tokens": cell.prompt, "output_tokens": cell.output}:
         raise ValueError("unexpected request recipe")
-    first, second = doc["baseline"], doc["plan"]
-    values = {order[0]: arm(first, order[0], cell), order[1]: arm(second, order[1], cell)}
-    native = bench.compare(first, second)
-    if native["warnings"] or native != doc["comparison"]:
-        raise ValueError("bad native comparison")
-    comparison = native if order == "DP" else bench.compare(second, first)
+    default, plan = doc["baseline"], doc["plan"]
+    values = {"D": arm(default, "D", cell), "P": arm(plan, "P", cell)}
+    if doc.get("launch_order", "DP") != order:
+        raise ValueError("launch order differs from protocol")
+    comparison = bench.compare(default, plan)
+    if comparison["warnings"] or comparison != doc["comparison"]:
+        raise ValueError("bad scorer comparison")
     output = comparison["metrics"]["output_tok_s"]
     if not math.isclose(output["ratio"], values["P"]["rate"] / values["D"]["rate"], rel_tol=1e-10):
         raise ValueError("throughput disagrees with token accounting")

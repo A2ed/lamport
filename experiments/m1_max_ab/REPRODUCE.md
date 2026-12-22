@@ -140,6 +140,7 @@ from replay import analyze
 print(json.dumps(analyze(Path.cwd()), indent=2))' "$exp"
 ```
 
-On reverse runs the raw comparison is default/plan. Keep the native files
-as written. Replay recomputes plan/default from the records. It also checks
-that no two arms have the same sequence of request start times.
+The stock command writes each pair in chronological order. On reverse
+runs, `pairs.py` verifies that comparison, swaps the intact arms and
+recomputes plan/default for the stock scorer. The separate `launch_order`
+field records PD. Replay also rejects duplicate request timing series.
